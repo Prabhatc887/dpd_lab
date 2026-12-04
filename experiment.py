@@ -1,4 +1,3 @@
-"""Run from this directory. Relative paths are shared with the RTL testbench."""
 from pathlib import Path
 import sys
 import numpy as np
@@ -67,18 +66,32 @@ def quant(z, frac):
 
 
 def fixed(iq, coeff):
+    iq = np.asarray(iq, dtype=np.int64)
+    coeff = np.asarray(coeff, dtype=np.int64)
+    if coeff.shape not in ((6, 2), (8, 2)):
+        raise ValueError("Expected six or eight complex coefficient pairs")
     prev = np.vstack(([0, 0], iq[:-1]))
     acc_i = np.zeros(len(iq), np.int64)
     acc_q = np.zeros_like(acc_i)
-    for tap, data in enumerate((iq, prev)):
+    current_power = (iq[:, 0]**2 + iq[:, 1]**2) >> 14
+    previous_power = np.r_[0, current_power[:-1]]
+
+    def accumulate(i, q, pair):
+        cr, ci = pair
+        acc_i[:] += i*cr - q*ci
+        acc_q[:] += i*ci + q*cr
+
+    for tap, (data, power) in enumerate(((iq, current_power), (prev, previous_power))):
         i, q = data.T
-        r = (i*i + q*q) >> 14
         for order in range(3):
-            cr, ci = coeff[tap*3 + order]
-            acc_i += i*cr - q*ci
-            acc_q += i*ci + q*cr
+            accumulate(i, q, coeff[tap*3 + order])
             if order < 2:
-                i, q = (i*r) >> 14, (q*r) >> 14
+                i, q = (i*power) >> 14, (q*power) >> 14
+    if len(coeff) == 8:
+        # Term 6 is x[n]|x[n-1]|² and term 7 is x[n-1]|x[n]|².
+        for data, power, pair in zip((iq, prev), (previous_power, current_power), coeff[6:]):
+            i, q = data.T
+            accumulate((i*power) >> 14, (q*power) >> 14, pair)
     raw = np.column_stack((acc_i, acc_q)) >> 12
     return np.clip(raw, -32768, 32767), np.count_nonzero((raw < -32768)|(raw > 32767))
 
@@ -87,9 +100,34 @@ def complex_iq(iq):
     return (iq[:, 0] + 1j*iq[:, 1]) / 16384
 
 
-def write_hex(name, iq):
+def write_hex(name, iq, output_dir=OUT):
     words = ((iq[:, 1] & 65535) << 16) | (iq[:, 0] & 65535)
-    (OUT/name).write_text("".join(f"{int(word):08x}\n" for word in words))
+    (output_dir/name).write_text("".join(f"{int(word):08x}\n" for word in words))
+
+
+def read_hex(path):
+    with path.open() as handle:
+        words = np.fromiter((int(line, 16) for line in handle), dtype=np.uint32)
+    return np.column_stack((words & 65535, words >> 16)).astype(np.int16)
+
+
+def plot_signals(x, plots):
+    """Plot the spectra and compare the second (bypass) and final waveforms."""
+    fig, ax = plt.subplots(1, 3, figsize=(14, 4), layout="constrained")
+    for name, signal in plots:
+        f, psd = spectrum(signal)
+        ax[0].plot(f/1e6, 10*np.log10(np.maximum(psd, 1e-30)), label=name)
+    ax[0].set(xlabel="Frequency (MHz)", ylabel="PSD (dB per Hz, relative)", title="Output spectrum")
+    ax[0].legend()
+    for name, signal in (plots[1], plots[-1]):
+        ax[1].scatter(abs(x[::16]), abs(signal[::16]), s=2, alpha=.4, label=name)
+        symbols = receive(signal)[:6].ravel()
+        ax[2].scatter(symbols.real, symbols.imag, s=3, alpha=.4, label=name)
+    ax[1].set(xlabel="Desired amplitude", ylabel="PA output amplitude", title="Gain compression")
+    ax[2].set(xlabel="I", ylabel="Q", title="Recovered 16-QAM", aspect="equal")
+    for axis in ax[1:]:
+        axis.legend()
+    return fig
 
 
 def main():
@@ -110,20 +148,7 @@ def main():
     write_hex("input.hex", iq)
     write_hex("coeff.hex", cq)
     write_hex("expected.hex", expected)
-    fig, ax = plt.subplots(1, 3, figsize=(14, 4), layout="constrained")
-    for name, signal in plots:
-        f, psd = spectrum(signal)
-        ax[0].plot(f/1e6, 10*np.log10(np.maximum(psd, 1e-30)), label=name)
-    ax[0].set(xlabel="Frequency (MHz)", ylabel="PSD (dB per Hz, relative)", title="Output spectrum")
-    ax[0].legend()
-    for name, signal in (plots[1], plots[3]):
-        ax[1].scatter(abs(x[::16]), abs(signal[::16]), s=2, alpha=.4, label=name)
-        symbols = receive(signal)[:6].ravel()
-        ax[2].scatter(symbols.real, symbols.imag, s=3, alpha=.4, label=name)
-    ax[1].set(xlabel="Desired amplitude", ylabel="PA output amplitude", title="Gain compression")
-    ax[2].set(xlabel="I", ylabel="Q", title="Recovered 16-QAM", aspect="equal")
-    for a in ax[1:]:
-        a.legend()
+    fig = plot_signals(x, plots)
     fig.savefig(OUT/"signal_plots.png", dpi=150)
     # Independent training and probe captures. Each capture starts with zero history.
     # Refitting the active PA requires its actual predistorted drive as the target.
@@ -137,8 +162,7 @@ def main():
         out, _ = fixed(quant(probe, 14), quant(c, 12))
         print(label, metrics(pa(complex_iq(out), compression), probe_ref))
     if "--rtl" in sys.argv:
-        words = np.array([int(v, 16) for v in (OUT/"rtl.hex").read_text().splitlines()])
-        actual = np.column_stack((words & 65535, words >> 16)).astype(np.int16)
+        actual = read_hex(OUT/"rtl.hex")
         np.testing.assert_array_equal(actual, expected)
         print("RTL through PA:", metrics(pa(complex_iq(actual), .60), ref))
 

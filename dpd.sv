@@ -1,6 +1,8 @@
 // Signed samples F14; signed coefficients F12. One clock domain.
-// Configure six words while idle and with the producer paused.
-module dpd(
+// Configure six words (eight with CROSS_TERMS) while idle and with the producer paused.
+module dpd #(
+    parameter bit CROSS_TERMS = 1'b0
+)(
     input logic clk, rst,
     input logic cfg_we,
     input logic [2:0] cfg_addr,
@@ -14,7 +16,8 @@ module dpd(
 );
     typedef enum logic [1:0] {IDLE, MAC, SEND} state_t;
     state_t state;
-    logic [31:0] coeff [0:5];
+    localparam logic [2:0] LAST_TERM = CROSS_TERMS ? 3'd7 : 3'd5;
+    logic [31:0] coeff [0:LAST_TERM];
     logic [2:0] term;
     logic signed [15:0] si, sq, prev_i, prev_q, delay_i, delay_q;
     logic signed [23:0] bi, bq;
@@ -22,6 +25,8 @@ module dpd(
     logic signed [31:0] ii, qq;
     logic [31:0] power_sum;
     logic signed [15:0] cr, ci;
+    logic signed [23:0] multiply_i, multiply_q;
+    logic signed [18:0] multiply_power;
     logic signed [42:0] next_bi, next_bq;
     logic signed [47:0] acc_i, acc_q, sum_i, sum_q;
 
@@ -32,8 +37,24 @@ module dpd(
     assign power_sum = $unsigned(ii) + $unsigned(qq);
     assign cr = coeff[term][15:0];
     assign ci = coeff[term][31:16];
-    assign next_bi = bi * power_reg;
-    assign next_bq = bq * power_reg;
+    always_comb begin
+        multiply_i = bi;
+        multiply_q = bq;
+        multiply_power = power_reg;
+        if (CROSS_TERMS && term == 5) begin
+            // Prepare x[n]|x[n-1]|² for term 6. History was updated on input acceptance.
+            multiply_i = 24'(prev_i);
+            multiply_q = 24'(prev_q);
+            multiply_power = delayed_power;
+        end else if (CROSS_TERMS && term == 6) begin
+            // Prepare x[n-1]|x[n]|² for term 7 using the same basis multipliers.
+            multiply_i = 24'(delay_i);
+            multiply_q = 24'(delay_q);
+            multiply_power = previous_power;
+        end
+    end
+    assign next_bi = multiply_i * multiply_power;
+    assign next_bq = multiply_q * multiply_power;
     assign sum_i = acc_i + bi*cr - bq*ci;
     assign sum_q = acc_q + bi*ci + bq*cr;
     assign s_ready = state == IDLE && !cfg_we && !rst;
@@ -57,7 +78,7 @@ module dpd(
             m_last <= 0;
         end else case (state)
             IDLE: begin
-                if (cfg_we && cfg_addr < 6) coeff[cfg_addr] <= cfg_data;
+                if (cfg_we && (CROSS_TERMS || cfg_addr < 6)) coeff[cfg_addr] <= cfg_data;
                 if (s_valid && s_ready) begin
                     bi <= 24'(si);
                     bq <= 24'(sq);
@@ -78,7 +99,7 @@ module dpd(
             MAC: begin
                 acc_i <= sum_i;
                 acc_q <= sum_q;
-                if (term == 5) begin
+                if (term == LAST_TERM) begin
                     m_data <= {saturate(sum_q), saturate(sum_i)};
                     state <= SEND;
                 end else begin
